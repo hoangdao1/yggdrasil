@@ -9,6 +9,8 @@ Architecture:
 Dependency: pip install 'yggdrasil[viz]'
 """
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import json
@@ -65,7 +67,7 @@ _RUNTIME_EVENT_TYPES = {
 }
 
 
-def _event_to_dict(event: "TraceEvent") -> dict[str, Any]:
+def _event_to_dict(event: TraceEvent) -> dict[str, Any]:
     """Convert a TraceEvent dataclass to a JSON-serializable dict."""
     return {
         "event_type": event.event_type,
@@ -227,7 +229,7 @@ def _summarize_events(
     }
 
 
-def _ctx_summary(ctx: "ExecutionContext", *, finalized: bool = False) -> dict[str, Any]:
+def _ctx_summary(ctx: ExecutionContext, *, finalized: bool = False) -> dict[str, Any]:
     summary = _summarize_events(
         [_event_to_dict(event) for event in ctx.trace],
         session_id=ctx.session_id,
@@ -324,7 +326,7 @@ class VizServer:
 
     def _build_app(self) -> Any:
         try:
-            from fastapi import FastAPI, WebSocket
+            from fastapi import FastAPI
             from fastapi.responses import HTMLResponse
             from fastapi.staticfiles import StaticFiles
         except ImportError as e:
@@ -455,7 +457,7 @@ class VizServer:
         if self._store and self._loop and self._loop.is_running() and not self._graph_refresh_in_flight:
             asyncio.run_coroutine_threadsafe(self._refresh_graph_snapshot(), self._loop)
 
-    def push_event(self, event: "TraceEvent", ctx: "ExecutionContext") -> None:
+    def push_event(self, event: TraceEvent, ctx: ExecutionContext) -> None:
         """Sync entry point called by the GraphExecutor event hook."""
         msg = {"type": "event", "data": _event_to_dict(event)}
         self._event_log.append(msg)
@@ -472,7 +474,7 @@ class VizServer:
             if is_fatal:
                 asyncio.run_coroutine_threadsafe(self.finalize(ctx), self._loop)
 
-    async def push_event_async(self, event: "TraceEvent", ctx: "ExecutionContext") -> None:
+    async def push_event_async(self, event: TraceEvent, ctx: ExecutionContext) -> None:
         """Async variant (called when hook is awaited)."""
         msg = {"type": "event", "data": _event_to_dict(event)}
         self._event_log.append(msg)
@@ -485,7 +487,7 @@ class VizServer:
         if is_fatal:
             await self.finalize(ctx)
 
-    async def finalize(self, ctx: "ExecutionContext", store: GraphStore | None = None) -> None:
+    async def finalize(self, ctx: ExecutionContext, store: GraphStore | None = None) -> None:
         """Send the full trace snapshot once execution completes."""
         snapshot_store = store or self._store
         graph_state = await _store_to_snapshot(snapshot_store) if snapshot_store else None
@@ -552,7 +554,7 @@ class VizServer:
 # ---------------------------------------------------------------------------
 
 async def serve_trace(
-    ctx: "ExecutionContext",
+    ctx: ExecutionContext,
     *,
     store: GraphStore | None = None,
     port: int = 7331,
@@ -606,7 +608,7 @@ class _LiveTraceCtx:
         self._server = server
         self._ctx: ExecutionContext | None = None
 
-    def attach(self, executor: Any, ctx: "ExecutionContext") -> None:
+    def attach(self, executor: Any, ctx: ExecutionContext) -> None:
         """Wire the executor's event hook to stream events via WebSocket."""
         self._ctx = ctx
         self._server.set_metadata(session_id=ctx.session_id, query=_query_text(ctx.query))
