@@ -25,6 +25,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+from yggdrasil_lm.core.budget import BudgetExceeded
 from yggdrasil_lm.core.executor import (
     ApprovalTask,
     ExecutionContext,
@@ -315,8 +316,11 @@ class Session:
             self.ctx.extra_messages.append(
                 {"role": "assistant", "content": final_text(self.ctx)},
             )
-        self.ctx.extra_messages[:] = await self.compactor.compact(
-            self.ctx.extra_messages, backend=self.executor._backend,
-        )
+        # A summary call spends from the session's budget. When the budget is spent,
+        # history is left as is and compacted on a later input; the run succeeded.
+        with contextlib.suppress(BudgetExceeded):
+            self.ctx.extra_messages[:] = await self.compactor.compact(
+                self.ctx.extra_messages, backend=self.executor.metered_backend(self.ctx),
+            )
         if self.checkpoint_each_input:
             await self.checkpoint()

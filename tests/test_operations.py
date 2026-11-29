@@ -117,6 +117,36 @@ async def test_runtime_budget_spans_sessions() -> None:
         assert rt.health()["window_tokens"] == 160  # noqa: PLR2004
 
 
+async def test_intent_inference_spends_from_the_budget() -> None:
+    def respond(model: str, system: str, messages: Any, tools: Any) -> Any:
+        is_router = model == app.executor._router_model and not tools
+        return end_turn('{"intent": "escalate"}' if is_router else "hmm", usage=USAGE)
+
+    app = GraphApp(backend=StubBackend(respond))
+    target = await app.add_agent("Target")
+    agent = await app.add_agent("Triage", routing_table={"escalate": target.node_id})
+    target_id, agent_id = target.node_id, agent.node_id
+    ctx = await app.run(agent, "help")
+    # Triage turn + router classification + Target turn: all three are recorded.
+    assert ctx.state.metadata["usage"]["calls"] == 3  # noqa: PLR2004
+    assert target_id in ctx.outputs
+
+    app.executor.default_budget = Budget(calls_per_window=1)
+    with pytest.raises(BudgetExceeded, match="call budget"):
+        await app.run(agent_id, "help")                         # the router call is refused
+
+
+async def test_summary_compaction_is_skipped_when_the_budget_is_spent() -> None:
+    from yggdrasil_lm.core.history import SummaryCompactor
+
+    app = GraphApp(backend=StubBackend([end_turn("ok", usage=USAGE)]), budget=Budget(calls_per_window=1))
+    agent = await app.add_agent("Bot")
+    session = await app.session("s", agent, compactor=SummaryCompactor(max_tokens=1, keep_recent=1))
+    ctx = await session.send("hello there")                     # the run's call spends the budget
+    assert ctx.state.metadata["usage"]["calls"] == 1             # no summary call was made
+    assert [m["role"] for m in session.history] == ["user", "assistant"]   # kept as is
+
+
 def test_backend_usage_is_normalised() -> None:
     anthropic = SimpleNamespace(usage=SimpleNamespace(input_tokens=5, output_tokens=7))
     openai = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=3, completion_tokens=4))

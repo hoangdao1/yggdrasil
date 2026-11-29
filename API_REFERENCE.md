@@ -568,6 +568,10 @@ After each LLM response `_infer_intent()` classifies the output via a lightweigh
 **`constraint_rules`** — declarative invariants checked against runtime state, inputs, and outputs.
 
 **`pause_before` / `pause_after` / `wait_for_input`** — enable human-in-the-loop and callback-driven workflows without leaving the core executor.
+Resuming at a `pause_before` node runs it, passing its gate once. Resuming at a
+`pause_after` node does not run it again: its earlier result is reused (traced
+as `agent_skip`) and execution moves on to the next node. A pause taken before
+the node does any work does not count against `max_hops`.
 
 **Tutorial**
 
@@ -1346,8 +1350,9 @@ class ExecutionContext:
     session_id:     str                # auto UUID
     outputs:        dict[str, Any]     # node_id → output dict
     trace:          list[TraceEvent]   # structured execution events (see TraceEvent)
-    max_hops:       int                # default: 20
-    hop_count:      int                # incremented each hop
+    max_hops:       int                # default: 20 — budget per run()
+    run_hops:       int                # hops in the current run (reset by run(), kept by resume())
+    hop_count:      int                # lifetime total of hops on this context
     extra_messages: list[dict[str, Any]]   # prepended to LLM message history
     state:          WorkflowState      # typed workflow state, pause metadata
     allowed_tools:  set[str] | None    # optional tool allowlist
@@ -1369,7 +1374,7 @@ from yggdrasil import print_trace
 ctx = await executor.run(agent.node_id, "my query")
 
 print(ctx.outputs[agent.node_id])   # {"text": "...", "intent": "..."}
-print(ctx.hop_count)                # number of nodes visited
+print(ctx.hop_count)                # number of nodes visited (lifetime of the context)
 print_trace(ctx)                    # pretty-print full execution tree
 
 # Iterate typed events

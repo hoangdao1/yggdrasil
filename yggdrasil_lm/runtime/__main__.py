@@ -1,6 +1,6 @@
 """Minimal standalone daemon over a durable store.
 
-    python -m yggdrasil_lm.runtime --store ygg.db --entry <agent-node-id> [--health-port 8081]
+    yggdrasil-runtime --store ygg.db --entry <agent-node-id> [--health-port 8081]
 
 Reads JSON lines on stdin — ``{"session_id": "...", "query": "..."}`` — and writes
 one JSON line per result to stdout: ``{"session_id", "text", "paused"}`` or
@@ -27,7 +27,7 @@ from yggdrasil_lm.runtime.session import final_text
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m yggdrasil_lm.runtime", description=__doc__)
+    p = argparse.ArgumentParser(prog="yggdrasil-runtime", description=__doc__)
     p.add_argument("--store", required=True, help="SQLite file holding the graph")
     p.add_argument("--entry", required=True, help="entry node id")
     p.add_argument("--provider", default=None, help="anthropic | compatible | claude-code")

@@ -87,3 +87,20 @@ def test_top_level_namespace_re_exports_all_layers():
     assert hasattr(yggdrasil_lm, "inspect_trace")
     assert hasattr(yggdrasil_lm, "print_trace")
     assert hasattr(yggdrasil_lm, "explain_run")
+
+
+# ---------------------------------------------------------------------------
+# console scripts — every [project.scripts] entry must resolve to a callable
+# ---------------------------------------------------------------------------
+
+def test_console_scripts_resolve():
+    import importlib
+    import tomllib
+    from pathlib import Path
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    scripts = tomllib.loads(pyproject.read_text())["project"].get("scripts", {})
+    for name, target in scripts.items():
+        module_name, _, attr = target.partition(":")
+        module = importlib.import_module(module_name)
+        assert callable(getattr(module, attr, None)), f"{name} -> {target} is not callable"

@@ -362,7 +362,7 @@ async def test_missing_sdk_raises_import_error(store, agent):
     with patch("yggdrasil_lm.backends.claude_code._SDK_AVAILABLE", False):
         ex = ClaudeCodeExecutor(store)
         with pytest.raises(ImportError, match="claude-agent-sdk"):
-            await ex._execute_agent(agent, MagicMock(query="test"))
+            await ex._execute_agent(agent, ExecutionContext(query="test"))
 
 
 @pytest.mark.asyncio
@@ -479,6 +479,33 @@ async def test_execute_agent_honors_pause_before(store):
     assert pause is not None
     assert pause.reason == "pause_before"
     assert pause.waiting_for == "Approve to continue."
+
+
+@pytest.mark.asyncio
+async def test_execute_agent_honors_pause_after_and_resumes_past_it(store):
+    """pause_after was silently ignored by this override; it must pause once the
+    agent has produced its result, and a resume at the node must not re-run it."""
+    node = AgentNode(
+        name="drafter", model="claude-haiku-4-5-20251001", system_prompt="s",
+        pause_after=True, routing_table={"default": "__END__"},
+    )
+    await store.upsert_node(node)
+    with (
+        patch("yggdrasil_lm.backends.claude_code._SDK_AVAILABLE", True),
+        patch("yggdrasil_lm.backends.claude_code.ClaudeCodeExecutor._run_with_query",
+              new_callable=AsyncMock,
+              return_value=_AgentRunResult(text="draft", tool_calls=0, cost_usd=None)) as mock_q,
+        patch("yggdrasil_lm.backends.claude_code._build_mcp_server", return_value=None),
+        patch("yggdrasil_lm.backends.claude_code.ClaudeAgentOptions", MagicMock()),
+    ):
+        ex = ClaudeCodeExecutor(store)
+        ctx = await ex.run(node.node_id, "write")
+        assert ctx.is_paused() and ctx.state.pending_pause.reason == "pause_after"
+        ctx = await ex.resume(node.node_id, ctx)
+
+    assert not ctx.is_paused()
+    assert ctx.outputs[node.node_id]["text"] == "draft"
+    mock_q.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

@@ -464,14 +464,27 @@ All six phases are implemented. User-facing guides:
 - Model ids were hard-coded in four places. They now live in
   `yggdrasil_lm/defaults.py` and can be overridden by environment variable.
 
-### Open issues (not addressed here)
+### Follow-up fixes
 
-- `pyproject.toml` `[project.scripts]` points `yggdrasil-config` and
-  `yggdrasil` at modules that do not exist (`yggdrasil_lm.config.cli`,
-  `yggdrasil_lm.graphadmin.cli`), so installing creates broken commands.
-- A paused hop spends budget. A `pause_before` on the last allowed hop leaves
-  no budget for the resumed node, as before; raise `max_hops` for such graphs.
-- Resuming a `pause_after` at the paused node re-runs that node, as before.
-  `Session.resume(entry=...)` lets callers pick the next node.
-- Router / intent-inference LLM calls are not counted against budgets; only
-  agent turns are.
+These were open after the first pass and are now fixed:
+
+- `pyproject.toml` `[project.scripts]` pointed `yggdrasil-config` and
+  `yggdrasil` at modules that no longer exist, so installing created broken
+  commands. Both are gone. `yggdrasil-runtime` (the runtime daemon) replaces
+  them, and a test checks that every declared script resolves.
+- **Pauses that do no work no longer spend hop budget.** The hop taken by a
+  `pause_before` gate or an `ApprovalNode` waiting for a decision is refunded,
+  so a gate on the last allowed hop still leaves room for the resumed node.
+  A `pause_after` hop did real work and still counts.
+- **Resuming a `pause_after` at the paused node continues past it.** The
+  node's earlier result is reused (traced as `agent_skip`,
+  `reason="resumed_after_pause"`) and it is not executed again. Before, the
+  node ran again and paused again, forever. `ClaudeCodeExecutor` ignored
+  `pause_after` entirely; it now honours it through the same shared gate.
+  Resume records a later fresh `run()` would otherwise inherit are cleared.
+- **Intent-inference and history-summary LLM calls spend from the budget.**
+  They go through `executor.metered_backend(ctx)`. A spent budget raises
+  `BudgetExceeded` on an intent call, as for agent turns. A session skips the
+  summary instead, and compacts on a later input, because the run itself
+  succeeded. Only `GraphExecutor.route()`, which runs outside any context, is
+  unmetered.

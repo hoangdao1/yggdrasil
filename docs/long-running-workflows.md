@@ -39,6 +39,18 @@ resumed = await executor.resume(approval.node_id, ctx, query="Continue.")
 
 When a paused workflow resumes, the trace records a `resume` event and execution continues with the preserved workflow state.
 
+Resuming at the paused node does the following:
+
+- `pause_before`: the node runs. Its gate is passed once for this resume.
+- `pause_after`: the node is **not** run again. Its earlier result is reused,
+  traced as `agent_skip`, and execution continues to the next node.
+- `ApprovalNode`: the node reads the decision from `state.data[input_key]`
+  and routes on it.
+
+A pause taken before the node does any work (`pause_before`, an approval
+wait) does not count against `max_hops`. A resume continues the paused run's
+hop budget and does not start a new one.
+
 ### Checkpoints
 
 Use checkpoints when the process that paused the run might not be the process that resumes it.

@@ -164,7 +164,10 @@ AgentRuntime(app, entry=agent, budget=Budget(tokens_per_window=50_000_000))  # a
 ```
 
 Token usage reported by the backend (`LLMResponse.usage`) is recorded on the
-context after every agent LLM call. Lifetime totals are in
+context after every LLM call the run makes: agent turns, intent inference
+for routing, and session history summaries (through
+`executor.metered_backend(ctx)`). A session whose budget is spent skips the
+summary and compacts later. Lifetime totals are in
 `ctx.state.metadata["usage"]`. Before each call the rolling window is checked;
 when it is spent, `BudgetExceeded` is raised with `retry_after_s`.
 
@@ -219,8 +222,10 @@ register_runtime_metrics(runtime)   # observable gauges on the global MeterProvi
 ## Standalone daemon
 
 ```bash
-python -m yggdrasil_lm.runtime --store ygg.db --entry <node-id> --health-port 8081
+yggdrasil-runtime --store ygg.db --entry <node-id> --health-port 8081
 ```
+
+`python -m yggdrasil_lm.runtime` runs the same thing.
 
 The daemon reads JSON lines on stdin (`{"session_id": ..., "query": ...}`) and
 writes one result line per input. `GET /healthz` returns `health()`. The graph

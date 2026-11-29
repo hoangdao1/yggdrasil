@@ -33,8 +33,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple
 
-from yggdrasil_lm.backends.llm import LLMBackend, ToolResult, default_backend
-from yggdrasil_lm.core.budget import Budget, check_budget, record_usage
+from yggdrasil_lm.backends.llm import LLMBackend, LLMResponse, ToolResult, default_backend
+from yggdrasil_lm.core.budget import Budget, BudgetExceeded, check_budget, record_usage
 from yggdrasil_lm.core.edges import Edge, EdgeType
 from yggdrasil_lm.core.history import _compact_history, compact_every
 from yggdrasil_lm.core.migration import (
@@ -1302,6 +1302,73 @@ def consume_pause_before(ctx: ExecutionContext, node_id: str) -> bool:
     return True
 
 
+_RESUMED_RESULTS_KEY = "_resumed_results"
+
+# Pauses taken before the node did any work: the hop they started is refunded,
+# so a gate never eats into the run's max_hops budget.
+_NO_WORK_PAUSES = frozenset({"pause_before", "approval_wait"})
+
+
+def take_resumed_result(ctx: ExecutionContext, node_id: str) -> Any | None:
+    """Pop the result a ``pause_after`` node produced before the run paused.
+
+    Resuming a ``pause_after`` at the paused node must continue *past* it — not
+    re-run it (a second LLM call that would pause again, forever).
+    """
+    results = ctx.state.metadata.get(_RESUMED_RESULTS_KEY) or {}
+    return results.pop(node_id, None)
+
+
+def _refund_hop(ctx: ExecutionContext) -> None:
+    """Give back the current run's hop for a node that did no work."""
+    ctx.run_hops = max(ctx.run_hops - 1, 0)
+
+
+def _forget_resume_records(ctx: ExecutionContext) -> None:
+    """A fresh run is not a resume: drop gate passes a previous resume left unused."""
+    ctx.state.metadata.pop(_CONSUMED_PAUSES_KEY, None)
+    ctx.state.metadata.pop(_RESUMED_RESULTS_KEY, None)
+
+
+class _MeteredBackend(LLMBackend):
+    """A backend view that checks and records one context's budget on every call.
+
+    Used for the side calls a run makes besides the agent loop — intent
+    inference, history summaries — so they spend from the same budget.
+    """
+
+    def __init__(
+        self,
+        inner: LLMBackend,
+        ctx: ExecutionContext,
+        account: Callable[[ExecutionContext, dict[str, int]], None],
+    ) -> None:
+        self.inner = inner
+        self.ctx = ctx
+        self.account = account
+
+    async def chat(
+        self,
+        model:      str,
+        system:     str,
+        messages:   list[dict[str, Any]],
+        tools:      list[dict[str, Any]],
+        max_tokens: int = 8096,
+    ) -> LLMResponse:
+        check_budget(self.ctx)
+        response = await self.inner.chat(model, system, messages, tools, max_tokens=max_tokens)
+        self.account(self.ctx, getattr(response, "usage", None) or {})
+        return response
+
+    def extend_messages(
+        self,
+        messages:     list[dict[str, Any]],
+        response:     LLMResponse,
+        tool_results: list[ToolResult],
+    ) -> list[dict[str, Any]]:
+        return self.inner.extend_messages(messages, response, tool_results)
+
+
 class GraphExecutor:
     """Executes a query by traversing the agent graph.
 
@@ -1455,6 +1522,7 @@ class GraphExecutor:
         ctx.max_hops = max_hops
         ctx.run_hops = 0
         begin_fresh_run(ctx)
+        _forget_resume_records(ctx)
         if extra_messages:
             ctx.extra_messages = list(extra_messages)
         if state:
@@ -1561,6 +1629,12 @@ class GraphExecutor:
             # the gate for every other session served by this process.
             if pause.reason == "pause_before":
                 ctx.state.metadata.setdefault(_CONSUMED_PAUSES_KEY, []).append(pause.node_id)
+            # Re-entering at a pause_after node continues past it with the result it
+            # already produced; the node is not executed again.
+            elif pause.reason == "pause_after" and "result" in pause.metadata:
+                ctx.state.metadata.setdefault(_RESUMED_RESULTS_KEY, {})[pause.node_id] = (
+                    pause.metadata["result"]
+                )
         # A resume continues the paused run: the hop budget is NOT reset.
         return await self._run_entry(entry_node_id, ctx, strategy)
 
@@ -1997,6 +2071,8 @@ class GraphExecutor:
         )
         ctx.state.pending_pause = pause
         ctx.state.status = "paused"
+        if reason in _NO_WORK_PAUSES:
+            _refund_hop(ctx)
         self._emit(
             ctx,
             "pause",
@@ -2591,14 +2667,9 @@ class GraphExecutor:
 
         Returns an early-result dict when the agent loop must not run at all.
         """
-        if node.pause_before and not consume_pause_before(ctx, node.node_id):
-            await self._pause_execution(
-                ctx,
-                node,
-                reason="pause_before",
-                waiting_for=node.wait_for_input,
-            )
-            return {"text": "", "intent": "default", "status": "paused"}
+        gated = await self._agent_gate(node, ctx, parent_event_id)
+        if gated is not None:
+            return gated
         # Pre-satisfied completion_paths → the node's work already exists; skip the
         # agent entirely. The symmetric complement of the not-done check in
         # _handle_completion_turn (a terminal turn with a declared path MISSING is
@@ -2619,6 +2690,47 @@ class GraphExecutor:
             return {"text": "already complete: every declared completion path exists",
                     "intent": "complete", "skipped": True}
         return None
+
+    async def _agent_gate(
+        self,
+        node:            AgentNode,
+        ctx:             ExecutionContext,
+        parent_event_id: str | None,
+    ) -> dict[str, Any] | None:
+        """The pause gates every agent executor honours before doing any work.
+
+        Returns the node's result when it must not run: a fresh ``pause_before``
+        (pauses now), or a resumed ``pause_after`` (continues with its earlier result).
+        """
+        if node.pause_before and not consume_pause_before(ctx, node.node_id):
+            await self._pause_execution(
+                ctx,
+                node,
+                reason="pause_before",
+                waiting_for=node.wait_for_input,
+            )
+            return {"text": "", "intent": "default", "status": "paused"}
+        resumed = take_resumed_result(ctx, node.node_id)
+        if resumed is None:
+            return None
+        _refund_hop(ctx)
+        self._emit(
+            ctx, "agent_skip", node.node_id, node.name or "",
+            payload={"reason": "resumed_after_pause"},
+            parent_event_id=parent_event_id,
+        )
+        return dict(resumed) if isinstance(resumed, dict) else {"text": str(resumed), "intent": "default"}
+
+    async def _pause_after(self, node: AgentNode, ctx: ExecutionContext, result: dict[str, Any]) -> None:
+        """Honour ``pause_after`` once the node has produced ``result``."""
+        if node.pause_after:
+            await self._pause_execution(
+                ctx,
+                node,
+                reason="pause_after",
+                waiting_for=node.wait_for_input,
+                metadata={"result": result},
+            )
 
     async def _prepare_agent_turn(
         self,
@@ -2961,7 +3073,7 @@ class GraphExecutor:
         and no visible answer, so downstream never sees "".
         """
         final_text = last_response.text or last_response.reasoning
-        intent = await self._infer_intent(final_text, node)
+        intent = await self._infer_intent(final_text, node, ctx)
         result = {"text": final_text, "intent": intent}
         await self._validate_node_schemas(
             node,
@@ -2969,14 +3081,7 @@ class GraphExecutor:
             ctx=ctx,
             parent_event_id=agent_event_id,
         )
-        if node.pause_after:
-            await self._pause_execution(
-                ctx,
-                node,
-                reason="pause_after",
-                waiting_for=node.wait_for_input,
-                metadata={"result": result},
-            )
+        await self._pause_after(node, ctx, result)
         self._emit_agent_end(node, ctx, final_text, intent, iterations, agent_event_id, t0)
         return result
 
@@ -3497,6 +3602,12 @@ class GraphExecutor:
             facts.extend(self._facts_from_nodes(src, await self.store.list_nodes()))
         return facts
 
+    def metered_backend(self, ctx: ExecutionContext) -> LLMBackend | None:
+        """The backend, metered against ``ctx``'s budget (None when there is none)."""
+        if self._backend is None:
+            return None
+        return _MeteredBackend(self._backend, ctx, self._account_usage)
+
     def _account_usage(self, ctx: ExecutionContext, usage: dict[str, int]) -> None:
         """Record one LLM call's tokens on the context and tell usage listeners."""
         record_usage(ctx, usage)
@@ -3680,8 +3791,14 @@ class GraphExecutor:
 
         return next_id
 
-    async def _infer_intent(self, text: str, node: AgentNode) -> str:
-        """Classify routing intent from agent output text."""
+    async def _infer_intent(
+        self, text: str, node: AgentNode, ctx: ExecutionContext | None = None,
+    ) -> str:
+        """Classify routing intent from agent output text.
+
+        With ``ctx`` the classifier call is checked against and recorded in the
+        context's budget like any agent call.
+        """
         if not node.routing_table:
             return "default"
         intents = [intent for intent in node.routing_table if intent != "default"]
@@ -3699,8 +3816,11 @@ class GraphExecutor:
             intents="\n".join(f"- {intent}" for intent in intents),
             text=text[:2000],
         )
+        backend: LLMBackend = self._backend
+        if ctx is not None:
+            backend = _MeteredBackend(backend, ctx, self._account_usage)
         try:
-            response = await self._require_backend().chat(
+            response = await backend.chat(
                 model=self._router_model,
                 system=_ROUTER_SYSTEM,
                 messages=[{"role": "user", "content": prompt}],
@@ -3708,6 +3828,8 @@ class GraphExecutor:
             )
             data = json.loads(response.text.strip())
             return str(data.get("intent", "default"))
+        except BudgetExceeded:
+            raise
         except Exception:  # noqa: BLE001 — intent inference is advisory; fall back to default
             return "default"
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yggdrasil-lm"
-version = "0.1.22"
+version = "0.2.0"
 description = "Yggdrasil: a Python framework for graph-native agent orchestration"
 readme = "README.md"
 license = { text = "MIT" }
@@ -43,8 +43,7 @@ observe     = ["opentelemetry-api>=1.20", "opentelemetry-sdk>=1.20"]
 viz         = ["fastapi>=0.100", "uvicorn>=0.24", "websockets>=11.0"]
 
 [project.scripts]
-yggdrasil-config = "yggdrasil_lm.config.cli:main"
-yggdrasil = "yggdrasil_lm.graphadmin.cli:main"
+yggdrasil-runtime = "yggdrasil_lm.runtime.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/hoangdao1/yggdrasil"

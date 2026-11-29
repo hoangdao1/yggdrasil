@@ -40,7 +40,6 @@ from yggdrasil_lm.core.executor import (
     RoutingDecision,
     _query_text,
     _summarise,
-    consume_pause_before,
 )
 from yggdrasil_lm.core.nodes import AgentNode, ToolNode
 from yggdrasil_lm.core.store import GraphStore
@@ -539,19 +538,14 @@ class ClaudeCodeExecutor(GraphExecutor):
         ctx:             ExecutionContext,
         parent_event_id: str | None = None,
     ) -> dict[str, Any]:
-        # Honor pause_before, mirroring GraphExecutor._execute_agent. This override
+        # Honor the pause gates, mirroring GraphExecutor._execute_agent. This override
         # replaces the whole method, so without this a human-in-the-loop gate on an
         # AgentNode (including the entry node of a sub-graph step) would be silently
         # skipped under the Claude Code executor and the run would proceed past the
         # intended review point. Suspend before doing any work (no SDK required).
-        if node.pause_before and not consume_pause_before(ctx, node.node_id):
-            await self._pause_execution(
-                ctx,
-                node,
-                reason="pause_before",
-                waiting_for=node.wait_for_input,
-            )
-            return {"text": "", "intent": "default", "status": "paused"}
+        gated = await self._agent_gate(node, ctx, parent_event_id)
+        if gated is not None:
+            return gated
 
         if not _SDK_AVAILABLE:
             raise ImportError(
@@ -586,10 +580,12 @@ class ClaudeCodeExecutor(GraphExecutor):
         )
         self._emit_builtin_tool_events(ctx, node, run_result, agent_event_id, bridged)
 
-        intent = await self._infer_intent(run_result.text, node)
+        intent = await self._infer_intent(run_result.text, node, ctx)
         self._emit_sdk_agent_end(node, ctx, run_result, intent, agent_event_id, t0)
 
-        return {"text": run_result.text, "intent": intent}
+        result = {"text": run_result.text, "intent": intent}
+        await self._pause_after(node, ctx, result)
+        return result
 
     def _emit_sdk_agent_start(
         self,
