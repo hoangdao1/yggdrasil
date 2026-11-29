@@ -13,6 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from yggdrasil_lm.defaults import agent_model
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -177,7 +179,7 @@ class AgentNode(Node):
     """
 
     node_type:      NodeType = Field(default=NodeType.AGENT, frozen=True)
-    model:          str      = "claude-sonnet-4-6"
+    model:          str      = Field(default_factory=agent_model)
     system_prompt:  str      = ""
     max_iterations: int      = 10
     # Output-token budget per LLM turn. Reasoning models need enough room for the

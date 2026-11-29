@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from yggdrasil_lm.backends.llm import AnthropicBackend, LLMBackend, OpenAIBackend
+from yggdrasil_lm.core.budget import Budget
 from yggdrasil_lm.core.edges import Edge
 from yggdrasil_lm.core.executor import ExecutionContext, GraphExecutor, QueryContent
+from yggdrasil_lm.core.migration import MigrationFn
 from yggdrasil_lm.core.nodes import (
     AgentNode,
     ContextNode,
@@ -24,7 +26,10 @@ from yggdrasil_lm.core.nodes import (
     ToolNode,
     TransformNode,
 )
+from yggdrasil_lm.core.retention import RetentionPolicy
 from yggdrasil_lm.core.store import GraphStore, NetworkXGraphStore
+from yggdrasil_lm.defaults import agent_model
+from yggdrasil_lm.runtime.session import Session
 from yggdrasil_lm.tools.registry import ToolRegistry, default_registry
 
 NodeRef = AgentNode | ToolNode | ContextNode | PromptNode | TransformNode | ReasonerNode | GraphNode | str
@@ -35,7 +40,7 @@ def create_agent(
     name: str,
     *,
     description: str = "",
-    model: str = "claude-sonnet-4-6",
+    model: str | None = None,
     system_prompt: str = "",
     routing_table: dict[str, str] | None = None,
     max_iterations: int = 10,
@@ -45,7 +50,7 @@ def create_agent(
     return AgentNode(
         name=name,
         description=description,
-        model=model,
+        model=model or agent_model(),
         system_prompt=system_prompt,
         routing_table=routing_table or {"default": END_NODE},
         max_iterations=max_iterations,
@@ -256,10 +261,17 @@ class GraphApp:
         provider: str | None = None,
         backend: LLMBackend | None = None,
         tool_registry: ToolRegistry | None = None,
+        retention: RetentionPolicy | None = None,
+        budget: Budget | None = None,
+        graph_version: str | None = None,
         **backend_kwargs: Any,
     ) -> None:
         self.store = store or NetworkXGraphStore()
         self._executor = executor
+        self.retention = retention
+        self.budget = budget
+        self.graph_version = graph_version
+        self._pending_migrations: list[tuple[str, str, MigrationFn]] = []
         self._provider = provider
         self._backend = backend
         self._backend_kwargs = backend_kwargs
@@ -275,7 +287,25 @@ class GraphApp:
                 backend=self._backend,
                 **self._backend_kwargs,
             )
+        if self._executor.__dict__.get("_ygg_app_configured"):
+            return self._executor
+        self._executor.__dict__["_ygg_app_configured"] = True
+        if self.retention is not None and self._executor.default_retention is None:
+            self._executor.default_retention = self.retention
+        if self.budget is not None and self._executor.default_budget is None:
+            self._executor.default_budget = self.budget
+        if self.graph_version is not None:
+            self._executor.graph_version = self.graph_version
+        for src, dst, fn in self._pending_migrations:
+            self._executor.register_migration(src, dst, fn)
         return self._executor
+
+    def register_migration(self, from_version: str, to_version: str, fn: MigrationFn) -> None:
+        """Rewrite checkpoints written for ``from_version`` of the graph (see core.migration)."""
+        if self._executor is not None and self._executor.__dict__.get("_ygg_app_configured"):
+            self._executor.register_migration(from_version, to_version, fn)
+        else:
+            self._pending_migrations.append((from_version, to_version, fn))
 
     async def add_agent(self, name: str, **kwargs: Any) -> AgentNode:
         agent = create_agent(name, **kwargs)
@@ -505,6 +535,22 @@ class GraphApp:
             query=query,
             strategy=strategy,
             **kwargs,
+        )
+
+    async def session(
+        self,
+        session_id: str,
+        entry: NodeRef,
+        **session_kwargs: Any,
+    ) -> Session:
+        """Open a long-lived conversation: restored from its latest checkpoint if any.
+
+        ``ctx = await (await app.session("user-42", agent)).send("hello")``. See
+        :class:`yggdrasil_lm.runtime.Session` for ``compactor``, ``guard``,
+        ``keep_checkpoints`` and friends.
+        """
+        return await Session.open(
+            self.executor, session_id, self._node_id(entry), **session_kwargs,
         )
 
     async def run_subgraph(

@@ -87,9 +87,16 @@ Magic values in comparisons are banned (`PLR2004`): name them
 ```bash
 make lint        # ruff: declarative-style + function-quality rules
 make typecheck   # mypy --strict
-make test        # behaviour tests + tests/test_code_quality.py AST gates
-make check       # all of the above
+make test        # behaviour tests + AST gates + coverage gate (fail_under)
+make test-fast   # same tests, no coverage — quickest local loop
+make coverage-html  # HTML report in htmlcov/
+make check       # lint + typecheck + test
 ```
+
+**Coverage gate.** `make test` and CI fail if line coverage of `yggdrasil_lm`
+drops below `fail_under` in `[tool.coverage.report]` (pyproject.toml). It is a
+ratchet: when your PR raises coverage, bump the number; never lower it to get a
+PR through — add tests instead. New modules should arrive with tests.
 
 Commit-time: `pre-commit run --all-files` (ruff). CI runs the full
 `make check` on every PR — a new monster function or imperative accumulator
@@ -131,7 +138,7 @@ LLM agents do better in this repo when changes stay local and explicit.
 Typical local verification:
 
 ```bash
-make check                    # ruff + mypy --strict + pytest (incl. quality gates)
+make check                    # ruff + mypy --strict + pytest (quality + coverage gates)
 python3 -m pytest tests -q    # behaviour tests + tests/test_code_quality.py
 python3 -m mypy               # strict; config in pyproject.toml [tool.mypy]
 ```

@@ -429,7 +429,24 @@ from yggdrasil_lm.backends.claude_code import ClaudeCodeExecutor
 
 # OpenTelemetry exporter (requires pip install 'yggdrasil[observe]')
 from yggdrasil_lm.exporters.otel import export_trace
+from yggdrasil_lm.exporters.metrics import register_runtime_metrics
+
+# Always-on runtime (also exported top-level: AgentRuntime, Session, SQLiteGraphStore, ...)
+from yggdrasil_lm.runtime import (
+    AgentRuntime, RuntimeLimits, RuntimeOverloaded, RuntimeStopped,
+    Session, SessionPausedError, final_text,
+    LeaseManager, LeaseHeld, LeaseLost,
+    Scheduler, CronSpec, CronError,
+    InboundMessage, IngressSource, MemoryIngress,
+)
+from yggdrasil_lm.backends.sqlite import SQLiteGraphStore
+from yggdrasil_lm.core.retention import RetentionPolicy, prune_session, prune_checkpoints
+from yggdrasil_lm.core.budget import Budget, BudgetExceeded
+from yggdrasil_lm.core.history import ClipCompactor, SummaryCompactor, HistoryCompactor
+from yggdrasil_lm.core.migration import MigrationRequired, rename_node_id
 ```
+
+Guides: [Sessions](docs/sessions.md) · [Always-on runtime](docs/always-on-runtime.md)
 
 ---
 

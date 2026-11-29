@@ -228,13 +228,17 @@ def _summarize_events(
 
 
 def _ctx_summary(ctx: "ExecutionContext", *, finalized: bool = False) -> dict[str, Any]:
-    return _summarize_events(
+    summary = _summarize_events(
         [_event_to_dict(event) for event in ctx.trace],
         session_id=ctx.session_id,
         query=_query_text(ctx.query),
         finalized=finalized,
         paused=ctx.is_paused(),
     )
+    # A RetentionPolicy(trace_limit=...) rotates old spans out of ctx.trace; say so,
+    # so the UI never presents a partial trace as the whole run.
+    summary["trace_evicted_count"] = int(ctx.state.metadata.get("_trace_evicted", 0))
+    return summary
 
 
 class VizServer:

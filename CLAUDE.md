@@ -278,6 +278,33 @@ Neural extraction → symbolic decision (with proof) → neural explanation. See
 Deep dive (lifecycle, the DSL, and why Datalog over a plain Python function):
 `docs/neurosymbolic-reasoning.md`.
 
+## Always-on agents (sessions + runtime)
+
+For a conversation that keeps history across inputs and restarts, use a `Session`;
+for many sessions / several workers / schedules, wrap it in an `AgentRuntime`.
+
+```python
+from yggdrasil_lm import AgentRuntime, GraphApp, RetentionPolicy, SQLiteGraphStore
+
+app = GraphApp(store=SQLiteGraphStore("ygg.db"),          # durable, multi-process
+               retention=RetentionPolicy(trace_limit=2000))  # bound long-lived growth
+agent = await app.add_agent("Bot", system_prompt="...")
+
+session = await app.session("user-42", agent)   # restores latest checkpoint
+ctx = await session.send("hello")                # history + checkpoint per input
+
+async with AgentRuntime(app, entry=agent, worker_id="w1") as rt:
+    ctx = await rt.ask("user-42", "hello")       # per-session queue + lease
+    await rt.every("user-42", "digest", cron="0 9 * * 1-5")
+```
+
+- `max_hops` is per run (`ctx.run_hops`); `ctx.hop_count` is the lifetime total.
+- A paused `Session` raises `SessionPausedError` on `send`; use `resume()` / `approve()`.
+- `session.remember(fact)` / tool `tools.memory.remember` → session-scoped memory.
+- `Budget(tokens_per_window=...)` raises `BudgetExceeded` (retry after `retry_after_s`).
+- `GraphApp(graph_version=...)` + `app.register_migration(...)` for paused sessions across deploys.
+- Guides: `docs/sessions.md`, `docs/always-on-runtime.md`.
+
 ## Multi-agent routing
 
 Route by keywords in the LLM's response. `"__END__"` terminates execution.
@@ -324,6 +351,9 @@ These are all runnable and tested — read before building:
 - `examples/subgraph_reuse.py` — reusable `GraphNode` sub-graph (extractor → critic) run against any backend
 - `examples/image_query_and_visual_rag.py` — inline image query and persistent visual RAG
 - `examples/neurosymbolic_pipeline.py` — neural extraction → symbolic Datalog reasoning (with proof) → neural explanation
+- `examples/durable_restart.py` — SQLite store + auto-checkpoint; resume after a restart
+- `examples/chat_session.py` — `Session` with history, compaction, long-term memory
+- `examples/always_on_runtime.py` — `AgentRuntime`: queues, cron, approval escalation, health
 
 ## Common mistakes
 
@@ -348,14 +378,17 @@ on violations; CI runs it on every PR.
   ≤8 args, cyclomatic ≤10. Extract a focused private helper when a budget is hit.
 - **No magic values in comparisons**: name them (`_LOW_CONFIDENCE_THRESHOLD`).
 - Full guide with examples: `CONTRIBUTING.md` → "Code Style: Declarative by Default".
+- **Coverage ratchet**: `make test`/CI fail below `fail_under` in
+  `[tool.coverage.report]`. Add tests with new code; raise the number, never lower it.
 - AST gates live in `tests/test_code_quality.py`; ruff rule families in
   `[tool.ruff.lint]` in `pyproject.toml` (C4, PERF, SIM, PLR, C901).
 
 ## Run tests
 
 ```bash
-make check                    # ruff + mypy + pytest — the full gate
-pytest                        # all tests
+make check                    # ruff + mypy + pytest + coverage gate — the full gate
+make test-fast                # all tests, no coverage
+pytest                        # all tests (coverage only when --cov is passed)
 pytest tests/test_app_api.py  # builder API tests
 pytest tests/test_examples.py # example smoke tests
 mypy                          # strict type check (must stay clean)

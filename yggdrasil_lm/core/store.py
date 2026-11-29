@@ -7,10 +7,12 @@ Swap it for Neo4jGraphStore (yggdrasil/backends/neo4j.py) in production.
 
 from __future__ import annotations
 
+import json
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from typing import Any
+from pathlib import Path
+from typing import Any, Self
 
 import networkx as nx
 
@@ -102,6 +104,60 @@ class GraphStore(ABC):
     # ------------------------------------------------------------------
     # Convenience helpers (implemented in terms of abstract methods)
     # ------------------------------------------------------------------
+
+    async def close(self) -> None:
+        """Release connections / threads. Safe to call more than once."""
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+    # ------------------------------------------------------------------
+    # Checkpoint index (override with an indexed query where available)
+    # ------------------------------------------------------------------
+
+    async def list_checkpoints(self, session_id: str) -> list[AnyNode]:
+        """The session's live checkpoint nodes, oldest first (by ``seq``)."""
+        nodes = await self.list_nodes(group_id=session_id, only_valid=True)
+        checkpoints = [n for n in nodes if n.attributes.get("origin") == "checkpoint"]
+        return sorted(
+            checkpoints,
+            key=lambda n: (int(n.attributes.get("seq", 0)), n.valid_at.isoformat()),
+        )
+
+    async def latest_checkpoint(self, session_id: str) -> AnyNode | None:
+        checkpoints = await self.list_checkpoints(session_id)
+        return checkpoints[-1] if checkpoints else None
+
+    # ------------------------------------------------------------------
+    # Key-value side table — leases, schedules, runtime bookkeeping.
+    # Optional: stores that cannot offer an atomic compare-and-set raise
+    # NotImplementedError, and the features that need it say so.
+    # ------------------------------------------------------------------
+
+    async def kv_get(self, key: str) -> Any | None:
+        """JSON value stored under ``key``, or None."""
+        raise NotImplementedError(f"{type(self).__name__} has no key-value support")
+
+    async def kv_set(self, key: str, value: Any) -> None:
+        raise NotImplementedError(f"{type(self).__name__} has no key-value support")
+
+    async def kv_delete(self, key: str) -> None:
+        raise NotImplementedError(f"{type(self).__name__} has no key-value support")
+
+    async def kv_scan(self, prefix: str) -> dict[str, Any]:
+        """Every ``key → value`` whose key starts with ``prefix``."""
+        raise NotImplementedError(f"{type(self).__name__} has no key-value support")
+
+    async def compare_and_set(self, key: str, expected: Any | None, new: Any | None) -> bool:
+        """Atomically replace ``key``'s value when it equals ``expected``.
+
+        ``expected=None`` means "key absent"; ``new=None`` deletes the key.
+        Returns True when the swap happened.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no compare-and-set support")
 
     async def expire_node(self, node_id: str) -> None:
         """Soft-delete a node by setting invalid_at to now."""
@@ -197,6 +253,7 @@ class NetworkXGraphStore(GraphStore):
         self._g: nx.MultiDiGraph[str] = nx.MultiDiGraph()
         self._nodes: dict[str, AnyNode] = {}
         self._edges: dict[str, Edge] = {}
+        self._kv: dict[str, str] = {}   # JSON-encoded, so callers never share mutable values
         self._metadata: dict[str, Any] = {
             "graph_name": "graph",
             "active_graph_revision_id": "",
@@ -214,6 +271,9 @@ class NetworkXGraphStore(GraphStore):
     # ------------------------------------------------------------------
 
     async def upsert_node(self, node: Node) -> None:
+        self._upsert_node_sync(node)
+
+    def _upsert_node_sync(self, node: Node) -> None:
         self._nodes[node.node_id] = node
         self._g.add_node(
             node.node_id,
@@ -223,6 +283,9 @@ class NetworkXGraphStore(GraphStore):
         )
 
     async def upsert_edge(self, edge: Edge) -> None:
+        self._upsert_edge_sync(edge)
+
+    def _upsert_edge_sync(self, edge: Edge) -> None:
         self._edges[edge.edge_id] = edge
         # NetworkX MultiDiGraph allows parallel edges; key=edge_id disambiguates.
         self._g.add_edge(
@@ -391,24 +454,62 @@ class NetworkXGraphStore(GraphStore):
             "metadata": self._metadata,
             "nodes": [n.model_dump(mode="json") for n in self._nodes.values()],
             "edges": [e.model_dump(mode="json") for e in self._edges.values()],
+            "kv": {k: json.loads(v) for k, v in self._kv.items()},
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NetworkXGraphStore:
-        """Restore a store from a serialised dict."""
+        """Restore a store from a serialised dict.
+
+        Purely synchronous, so it is safe to call inside a running event loop.
+        """
         store = cls()
-        import asyncio
-        loop = asyncio.new_event_loop()
-        try:
-            for nd in data.get("nodes", []):
-                loop.run_until_complete(store.upsert_node(node_from_dict(nd)))
-            for ed in data.get("edges", []):
-                loop.run_until_complete(store.upsert_edge(Edge.model_validate(ed)))
-            if "metadata" in data and isinstance(data["metadata"], dict):
-                store._metadata = dict(data["metadata"])
-        finally:
-            loop.close()
+        for nd in data.get("nodes", []):
+            store._upsert_node_sync(node_from_dict(nd))
+        for ed in data.get("edges", []):
+            store._upsert_edge_sync(Edge.model_validate(ed))
+        if "metadata" in data and isinstance(data["metadata"], dict):
+            store._metadata = dict(data["metadata"])
+        store._kv = {k: json.dumps(v) for k, v in (data.get("kv") or {}).items()}
         return store
+
+    async def save(self, path: str | Path) -> None:
+        """Write the whole store to a JSON file (atomically, via a temp file)."""
+        target = Path(path)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.to_dict(), default=str))
+        tmp.replace(target)
+
+    @classmethod
+    async def load(cls, path: str | Path) -> NetworkXGraphStore:
+        return cls.from_dict(json.loads(Path(path).read_text()))
+
+    # ------------------------------------------------------------------
+    # Key-value side table (single-process: no await between read and write)
+    # ------------------------------------------------------------------
+
+    async def kv_get(self, key: str) -> Any | None:
+        raw = self._kv.get(key)
+        return None if raw is None else json.loads(raw)
+
+    async def kv_set(self, key: str, value: Any) -> None:
+        self._kv[key] = json.dumps(value, default=str)
+
+    async def kv_delete(self, key: str) -> None:
+        self._kv.pop(key, None)
+
+    async def kv_scan(self, prefix: str) -> dict[str, Any]:
+        return {k: json.loads(v) for k, v in self._kv.items() if k.startswith(prefix)}
+
+    async def compare_and_set(self, key: str, expected: Any | None, new: Any | None) -> bool:
+        current = self._kv.get(key)
+        if (None if current is None else json.loads(current)) != expected:
+            return False
+        if new is None:
+            self._kv.pop(key, None)
+        else:
+            self._kv[key] = json.dumps(new, default=str)
+        return True
 
     def get_metadata(self) -> dict[str, Any]:
         return dict(self._metadata)

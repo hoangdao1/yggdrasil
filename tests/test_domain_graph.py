@@ -84,10 +84,10 @@ async def test_relation_and_edge_type_filters_compose(domain_graph):
 
 
 # --- serialisation round-trip ----------------------------------------------
-# NOTE: NetworkXGraphStore.from_dict() spins its own event loop and so cannot
-# run inside an async test. We instead exercise the same building blocks it
-# uses (model_dump -> node_from_dict / Edge.model_validate), which is what
-# carries the new endpoints across a persisted snapshot.
+# These exercise the building blocks NetworkXGraphStore.from_dict() uses
+# (model_dump -> node_from_dict / Edge.model_validate), which is what carries the
+# new endpoints across a persisted snapshot. from_dict itself is covered in
+# tests/test_durable_store.py.
 
 def test_node_domain_type_survives_serialisation():
     node = ContextNode(name="get_user_latency", domain_type="monitor")

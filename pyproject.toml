@@ -38,7 +38,7 @@ openai      = ["openai>=1.0"]
 neo4j       = ["neo4j>=5.0"]
 claude-code = ["claude-agent-sdk>=0.1"]
 embeddings  = ["sentence-transformers>=3.0"]
-dev         = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.17,<0.18", "mypy>=1.11", "types-networkx", "rich>=13.0"]
+dev         = ["pytest>=8.0", "pytest-asyncio>=0.23", "pytest-cov>=5.0", "ruff>=0.17,<0.18", "mypy>=1.11", "types-networkx", "rich>=13.0"]
 observe     = ["opentelemetry-api>=1.20", "opentelemetry-sdk>=1.20"]
 viz         = ["fastapi>=0.100", "uvicorn>=0.24", "websockets>=11.0"]
 
@@ -65,6 +65,24 @@ include = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+
+# Coverage is opt-in per invocation (`make test` / CI pass --cov), so running a
+# single test file never trips the threshold. Line coverage of the package only.
+[tool.coverage.run]
+source = ["yggdrasil_lm"]
+
+[tool.coverage.report]
+# Ratchet: 76% when the gate was added, 81.5% after the always-on runtime landed.
+# Raise it as coverage improves; never lower it to make a PR pass.
+fail_under = 80
+show_missing = true
+skip_covered = true
+skip_empty = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@(abc\\.)?abstractmethod",
+]
 
 [tool.mypy]
 python_version = "3.11"

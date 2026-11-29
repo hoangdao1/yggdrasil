@@ -176,6 +176,14 @@ Each `TraceEvent` has an `event_type` string. The most common types are:
 - `retry`, `validation`
 - `checkpoint`
 - `approval_task`
+- `lease` (a session lease acquired by an always-on worker)
+- `schedule` (an approval deadline set or fired)
+- `migration` (a checkpoint migrated to the current graph version)
+- `error` (including `error_type="cancelled"` for an interrupted run)
+
+When a context has a `RetentionPolicy(trace_limit=...)`, old spans are rotated out of
+`ctx.trace`; `ctx.state.metadata["_trace_evicted"]` counts them. Event hooks and exporters
+still receive every event when it is emitted.
 
 ---
 
@@ -192,6 +200,20 @@ export_trace(ctx.trace, service_name="yggdrasil")
 ```
 
 This lets you send execution data to systems like Datadog, Jaeger, SigNoz, and Honeycomb.
+
+### Runtime metrics
+
+For an always-on `AgentRuntime`, register observable gauges (active sessions, queue
+depth, leases held, oldest pause age, tokens in the budget window, uptime):
+
+```python
+from yggdrasil_lm.exporters.metrics import register_runtime_metrics
+
+register_runtime_metrics(runtime)          # global MeterProvider, or pass meter=
+runtime.health()                           # the same figures as a dict
+```
+
+See [Always-on runtime](always-on-runtime.md).
 
 ---
 

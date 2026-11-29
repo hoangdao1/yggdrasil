@@ -17,6 +17,7 @@ Execution strategies:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import graphlib
 import inspect
@@ -33,7 +34,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple
 
 from yggdrasil_lm.backends.llm import LLMBackend, ToolResult, default_backend
+from yggdrasil_lm.core.budget import Budget, check_budget, record_usage
 from yggdrasil_lm.core.edges import Edge, EdgeType
+from yggdrasil_lm.core.history import _compact_history, compact_every
+from yggdrasil_lm.core.migration import (
+    BLOCKED_KEY as MIGRATION_BLOCKED_KEY,
+    MigrationFn,
+    MigrationRegistry,
+    ensure_resumable,
+    migrate_context,
+)
 from yggdrasil_lm.core.nodes import (
     AgentNode,
     AnyNode,
@@ -52,7 +62,17 @@ from yggdrasil_lm.core.nodes import (
     ToolNode,
     TransformNode,
 )
+from yggdrasil_lm.core.retention import (
+    RetentionPolicy,
+    apply_retention,
+    begin_fresh_run,
+    idempotency_get,
+    idempotency_put,
+    next_checkpoint_seq,
+    prune_checkpoints,
+)
 from yggdrasil_lm.core.store import GraphStore, _cosine, _normalize
+from yggdrasil_lm.defaults import router_model as default_router_model
 
 # ---------------------------------------------------------------------------
 # TraceEvent — structured, typed execution event
@@ -217,72 +237,6 @@ _TOOL_CALL_CORRECTION_PROMPT = (
     "answer and no tool-call markup."
 )
 
-# Bounded rolling history. In a long ReAct loop the message history only ever GROWS
-# (each turn appends the assistant message + its tool results), and every turn re-reads
-# ALL of it — so cost is O(turns × context). To bound the re-read, once the history is
-# long we SHRINK the content of older turns in place (clip long text + tool-result
-# bodies, keeping tool_use/tool_call blocks intact so pairing/caching stay valid),
-# while keeping the head (task/setup) and the most recent turns full. Batch-triggered
-# (every _HISTORY_COMPACT_EVERY turns) so the cache prefix is only invalidated
-# occasionally, not every turn. Env-tunable; _HISTORY_COMPACT_EVERY=0 disables it.
-_HISTORY_COMPACT_EVERY = int(os.environ.get("YGG_HISTORY_COMPACT_EVERY", "6"))
-_HISTORY_HEAD_KEEP = int(os.environ.get("YGG_HISTORY_HEAD_KEEP", "2"))
-_HISTORY_RECENT_KEEP = int(os.environ.get("YGG_HISTORY_RECENT_KEEP", "6"))
-_HISTORY_ELIDE_CHARS = int(os.environ.get("YGG_HISTORY_ELIDE_CHARS", "600"))
-_HISTORY_ELIDE_MARK = "…[history-elided]"
-
-
-def _clip_for_history(text: str) -> str:
-    """Clip an old message's text to a small head, marked so re-compaction is a no-op."""
-    if len(text) <= _HISTORY_ELIDE_CHARS or _HISTORY_ELIDE_MARK in text:
-        return text
-    return text[:_HISTORY_ELIDE_CHARS] + f" {_HISTORY_ELIDE_MARK} (+{len(text) - _HISTORY_ELIDE_CHARS} chars)"
-
-
-def _shrink_tool_result_content(block: dict[str, Any]) -> None:
-    """Clip a tool_result block's inner content in place (string or block list)."""
-    inner = block.get("content")
-    if isinstance(inner, str):
-        block["content"] = _clip_for_history(inner)
-    elif isinstance(inner, list):
-        for ib in inner:
-            if isinstance(ib, dict) and isinstance(ib.get("text"), str):
-                ib["text"] = _clip_for_history(ib["text"])
-
-
-def _shrink_message_content(msg: dict[str, Any]) -> None:
-    """Shrink one old message's bulky content IN PLACE, preserving tool_use/tool_call
-    blocks (pairing) and roles. Handles both Anthropic (content = str | list of blocks
-    incl. tool_use/tool_result) and OpenAI (content = str, plus a tool_calls key) shapes."""
-    content = msg.get("content")
-    if isinstance(content, str):
-        msg["content"] = _clip_for_history(content)
-    elif isinstance(content, list):
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            bt = block.get("type")
-            if bt == "text" and isinstance(block.get("text"), str):
-                block["text"] = _clip_for_history(block["text"])
-            elif bt == "tool_result":
-                _shrink_tool_result_content(block)
-            # tool_use / other blocks are left intact (needed for tool pairing).
-    # OpenAI 'tool' role messages carry their payload in 'content' (handled above);
-    # assistant 'tool_calls' are left untouched.
-
-
-def _compact_history(messages: list[dict[str, Any]]) -> None:
-    """Shrink the MIDDLE of a long message history in place — everything except the
-    first _HISTORY_HEAD_KEEP messages (task/setup) and the last _HISTORY_RECENT_KEEP
-    (the turns the model is actively working). No messages are removed (tool pairing
-    stays valid); only bulky old content is clipped. Idempotent (marked clips are
-    skipped), so re-running only touches newly-aged messages."""
-    n = len(messages)
-    if n <= _HISTORY_HEAD_KEEP + _HISTORY_RECENT_KEEP:
-        return
-    for msg in messages[_HISTORY_HEAD_KEEP : n - _HISTORY_RECENT_KEEP]:
-        if isinstance(msg, dict):
-            _shrink_message_content(msg)
 
 # Type alias for multimodal query content (mirrors the Anthropic Messages API).
 # A plain str is treated as a single text block.  A list follows the Anthropic
@@ -436,12 +390,16 @@ class ExecutionContext:
     outputs:    dict[str, Any]        = field(default_factory=dict)
     trace:      list[TraceEvent]      = field(default_factory=list)
     max_hops:   int                   = 20
-    hop_count:  int                   = 0
+    hop_count:  int                   = 0   # lifetime total (stats / trace)
+    run_hops:   int                   = 0   # hops in the current run — the budget max_hops applies to
 
     extra_messages: list[dict[str, Any]] = field(default_factory=list)
     state: WorkflowState = field(default_factory=WorkflowState)
     allowed_tools: set[str] | None = None
     _active_subgraphs: list[str] = field(default_factory=list)
+    retention: RetentionPolicy = field(default_factory=RetentionPolicy)
+    auto_checkpoint: AutoCheckpoint = "off"
+    budget: Budget | None = None
 
     def is_paused(self) -> bool:
         return self.state.status == "paused"
@@ -449,6 +407,7 @@ class ExecutionContext:
     def snapshot(self) -> dict[str, Any]:
         """Serialize the execution context for durable checkpointing."""
         return {
+            "snapshot_version": SNAPSHOT_VERSION,
             "query": self.query,
             "session_id": self.session_id,
             "outputs": self.outputs,
@@ -468,6 +427,7 @@ class ExecutionContext:
             ],
             "max_hops": self.max_hops,
             "hop_count": self.hop_count,
+            "run_hops": self.run_hops,
             "extra_messages": self.extra_messages,
             "state": {
                 "data": self.state.data,
@@ -503,6 +463,9 @@ class ExecutionContext:
                 "metadata": self.state.metadata,
             },
             "allowed_tools": sorted(self.allowed_tools) if self.allowed_tools is not None else None,
+            **({} if self.retention.is_default else {"retention": self.retention.to_dict()}),
+            "auto_checkpoint": self.auto_checkpoint,
+            **({} if self.budget is None else {"budget": self.budget.to_dict()}),
         }
 
     @classmethod
@@ -572,9 +535,14 @@ class ExecutionContext:
             ],
             max_hops=data.get("max_hops", 20),
             hop_count=data.get("hop_count", 0),
+            # Pre-run_hops snapshots: the old budget counter WAS hop_count.
+            run_hops=data.get("run_hops", data.get("hop_count", 0)),
             extra_messages=data.get("extra_messages", []),
             state=state,
             allowed_tools=set(data["allowed_tools"]) if data.get("allowed_tools") is not None else None,
+            retention=RetentionPolicy.from_dict(data.get("retention")),
+            auto_checkpoint=data.get("auto_checkpoint", "off"),
+            budget=Budget.from_dict(data.get("budget")),
         )
 
 
@@ -1126,10 +1094,25 @@ Respond with JSON only:
 # ExecutionOptions — security and tenancy controls for run()
 # ---------------------------------------------------------------------------
 
+AutoCheckpoint = Literal["off", "pause", "run_end", "both"]
+SNAPSHOT_VERSION = 2
+
+# Which run outcomes write a checkpoint, per AutoCheckpoint mode.
+_AUTO_CHECKPOINT_ON: dict[str, frozenset[bool]] = {
+    "off": frozenset(),
+    "pause": frozenset({True}),
+    "run_end": frozenset({False}),
+    "both": frozenset({True, False}),
+}
+
+
 class ExecutionOptions(NamedTuple):
     """Runtime controls for GraphExecutor.run()."""
 
     allowed_tools: set[str] | None = None
+    # Checkpoint automatically when the run pauses ("pause"), finishes
+    # ("run_end"), or both. None → the executor's default_auto_checkpoint.
+    auto_checkpoint: AutoCheckpoint | None = None
 
 
 @dataclass
@@ -1265,6 +1248,60 @@ class _AgentTurnLoop:
     completion_nudges:     int = 0
 
 
+def _hook_task_done(tasks: set[asyncio.Task[Any]]) -> Callable[[asyncio.Task[Any]], None]:
+    """Done-callback: forget the task and log (not swallow) its exception."""
+    def _done(task: asyncio.Task[Any]) -> None:
+        tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            _log.warning("async event hook failed", exc_info=task.exception())
+    return _done
+
+
+def _checkpoint_attributes(ctx: ExecutionContext, seq: int) -> dict[str, Any]:
+    """Indexable checkpoint metadata: ordering, status, and the next approval deadline."""
+    due = [
+        task.due_at for task in ctx.state.inbox.values()
+        if task.status == "pending" and task.due_at is not None
+    ]
+    return {
+        "origin": "checkpoint",
+        "session_id": ctx.session_id,
+        "graph_version": ctx.state.graph_version,
+        "seq": seq,
+        "status": ctx.state.status,
+        "pending_due_at": min(due).isoformat() if due else None,
+    }
+
+
+def _take_hop(ctx: ExecutionContext) -> bool:
+    """Spend one hop of the current run's budget; False when it is exhausted."""
+    if ctx.run_hops >= ctx.max_hops:
+        return False
+    ctx.run_hops += 1
+    ctx.hop_count += 1
+    return True
+
+
+_CONSUMED_PAUSES_KEY = "_consumed_pauses"
+
+# Cancel message meaning "stop, but do not checkpoint" (the session moved to another worker).
+CANCEL_WITHOUT_CHECKPOINT = "ygg:cancel-without-checkpoint"
+
+
+def consume_pause_before(ctx: ExecutionContext, node_id: str) -> bool:
+    """True (and forget it) when ``node_id``'s pause_before was already honored.
+
+    Resuming a ``pause_before`` records the node in the context — never in the
+    shared graph — so the resumed run passes the gate exactly once while other
+    sessions, and a later loop back to the node, still pause.
+    """
+    consumed = ctx.state.metadata.get(_CONSUMED_PAUSES_KEY) or []
+    if node_id not in consumed:
+        return False
+    consumed.remove(node_id)
+    return True
+
+
 class GraphExecutor:
     """Executes a query by traversing the agent graph.
 
@@ -1283,17 +1320,27 @@ class GraphExecutor:
         backend:      LLMBackend | None = None,
         embedder:     Any = None,
         context_navigator: ContextNavigator | None = None,
-        router_model: str = "claude-haiku-4-5-20251001",
+        router_model: str | None = None,
     ) -> None:
         self.store        = store
         self.composer     = composer or AgentComposer(
             store, embedder=embedder, context_navigator=context_navigator
         )
         self._backend: LLMBackend | None = backend or default_backend()
-        self._router_model = router_model
+        self._router_model = router_model or default_router_model()
 
         self._tool_fns: dict[str, Any] = {}
         self._event_hooks: list[Callable[[TraceEvent, ExecutionContext], Any]] = []
+        self._hook_tasks: set[asyncio.Task[Any]] = set()
+        # Applied to contexts this executor creates (run() without execution_context).
+        self.default_retention: RetentionPolicy | None = None
+        self.default_auto_checkpoint: AutoCheckpoint = "off"
+        self.default_budget: Budget | None = None
+        # Stamped on new contexts; checkpoints from other versions are migrated on load.
+        self.graph_version: str | None = None
+        self.migrations = MigrationRegistry()
+        # Called as fn(ctx, usage) after every agent LLM call (e.g. a runtime-wide ledger).
+        self.usage_listeners: list[Callable[[ExecutionContext, dict[str, int]], None]] = []
 
     def register_tool(self, callable_ref: str, fn: Any) -> None:
         """Register a callable under its dotted ref string."""
@@ -1338,10 +1385,40 @@ class GraphExecutor:
         )
         ctx.trace.append(event)
         for hook in getattr(self, "_event_hooks", []):
-            hook_result = hook(event, ctx)
-            if asyncio.iscoroutine(hook_result):
-                asyncio.create_task(hook_result)
+            self._fire_hook(hook, event, ctx)
         return event
+
+    def _fire_hook(
+        self,
+        hook: Callable[[TraceEvent, ExecutionContext], Any],
+        event: TraceEvent,
+        ctx: ExecutionContext,
+    ) -> None:
+        """Run one event hook; a failing hook is logged, never fatal to the run.
+
+        Coroutine hooks become tracked tasks (a bare ``create_task`` can be
+        garbage-collected mid-flight and silently drops its exception) that
+        :meth:`drain_hooks` awaits on shutdown.
+        """
+        try:
+            hook_result = hook(event, ctx)
+        except Exception:  # noqa: BLE001 — observers must not break execution
+            _log.warning("event hook %r raised on %s", hook, event.event_type, exc_info=True)
+            return
+        if not asyncio.iscoroutine(hook_result):
+            return
+        tasks = self.__dict__.setdefault("_hook_tasks", set())
+        task = asyncio.ensure_future(hook_result)
+        tasks.add(task)
+        task.add_done_callback(_hook_task_done(tasks))
+
+    async def drain_hooks(self, timeout: float | None = None) -> bool:
+        """Await outstanding async event hooks; False when ``timeout`` expired first."""
+        pending = set(self.__dict__.get("_hook_tasks", set()))
+        if not pending:
+            return True
+        _done, still_pending = await asyncio.wait(pending, timeout=timeout)
+        return not still_pending
 
     # ------------------------------------------------------------------
     # Public entry points
@@ -1358,12 +1435,26 @@ class GraphExecutor:
         state: dict[str, Any] | None = None,
         allowed_tools: list[str] | None = None,
         options: ExecutionOptions | None = None,
+        retention: RetentionPolicy | None = None,
         **kwargs: Any,
     ) -> ExecutionContext:
         """Execute a query starting from entry_node_id."""
         ctx = execution_context or ExecutionContext(query=query, max_hops=max_hops)
+        policy = retention or (None if execution_context else self.__dict__.get("default_retention"))
+        if policy is not None:
+            ctx.retention = policy
+        if options is not None and options.auto_checkpoint is not None:
+            ctx.auto_checkpoint = options.auto_checkpoint
+        elif execution_context is None:
+            ctx.auto_checkpoint = self.__dict__.get("default_auto_checkpoint", "off")
+        if execution_context is None and ctx.budget is None:
+            ctx.budget = self.__dict__.get("default_budget")
+        if execution_context is None and self.__dict__.get("graph_version"):
+            ctx.state.graph_version = self.__dict__["graph_version"]
         ctx.query = query
         ctx.max_hops = max_hops
+        ctx.run_hops = 0
+        begin_fresh_run(ctx)
         if extra_messages:
             ctx.extra_messages = list(extra_messages)
         if state:
@@ -1372,6 +1463,12 @@ class GraphExecutor:
             ctx.allowed_tools = set(allowed_tools)
         if options is not None and options.allowed_tools is not None:
             ctx.allowed_tools = options.allowed_tools
+        return await self._run_entry(entry_node_id, ctx, strategy)
+
+    async def _run_entry(
+        self, entry_node_id: str, ctx: ExecutionContext, strategy: str,
+    ) -> ExecutionContext:
+        """Dispatch the strategy from ``entry_node_id`` on a prepared context."""
         try:
             entry = await self.store.get_node(entry_node_id)
             if entry is None:
@@ -1389,6 +1486,12 @@ class GraphExecutor:
                     await self._run_topological(entry_node_id, ctx)
                 case _:
                     raise ValueError(f"Unknown strategy: {strategy!r}")
+            apply_retention(ctx)
+            if ctx.is_paused() in _AUTO_CHECKPOINT_ON.get(ctx.auto_checkpoint, frozenset()):
+                await self.checkpoint_context(ctx, name="Auto checkpoint")
+        except asyncio.CancelledError as cancel:
+            await self._on_interrupted(ctx, entry_node_id, cancel)
+            raise
         except Exception as exc:
             _log.error(
                 "Executor fatal error [session=%s node=%s]: %s",
@@ -1408,6 +1511,28 @@ class GraphExecutor:
 
         return ctx
 
+    async def _on_interrupted(
+        self, ctx: ExecutionContext, entry_node_id: str, cancel: asyncio.CancelledError,
+    ) -> None:
+        """A run was cancelled (shutdown, SIGTERM, timeout): record it, keep it resumable.
+
+        Marks the context ``interrupted`` and, when auto-checkpointing is on, writes
+        a checkpoint (shielded from the cancellation) so another process can resume
+        from the last completed hop. Side effects already performed are protected on
+        replay only by the tool's ``idempotency_key``. A cancel carrying
+        :data:`CANCEL_WITHOUT_CHECKPOINT` (a lost lease) never checkpoints — another
+        worker owns the session now.
+        """
+        ctx.state.status = "interrupted"
+        self._emit(
+            ctx, "error", entry_node_id, "",
+            payload={"error": "run cancelled", "error_type": "cancelled"},
+        )
+        if CANCEL_WITHOUT_CHECKPOINT in cancel.args or ctx.auto_checkpoint == "off":
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.shield(self.checkpoint_context(ctx, name="Interrupted checkpoint"))
+
     async def resume(
         self,
         entry_node_id: str,
@@ -1417,6 +1542,7 @@ class GraphExecutor:
         strategy: str = "sequential",
     ) -> ExecutionContext:
         """Resume a paused workflow context."""
+        ensure_resumable(ctx)
         if query is not None:
             ctx.query = query
         ctx.state.status = "running"
@@ -1430,23 +1556,13 @@ class GraphExecutor:
                 pause.node_name,
                 payload={"token": pause.token, "waiting_for": pause.waiting_for},
             )
-            # If the pause was a pause_before, clear that flag on the node so it
-            # doesn't immediately re-pause when revisited during the resumed run.
+            # Let the resumed run pass this pause_before gate once. Recorded on the
+            # context, never on the shared node: mutating the graph would disable
+            # the gate for every other session served by this process.
             if pause.reason == "pause_before":
-                try:
-                    paused_node = await self.store.get_node(pause.node_id)
-                    if isinstance(paused_node, AgentNode):
-                        paused_node.pause_before = False
-                        await self.store.upsert_node(paused_node)
-                except Exception:  # noqa: BLE001 — best effort; worst case the node re-pauses
-                    _log.debug("could not clear pause_before on %s", pause.node_id, exc_info=True)
-        return await self.run(
-            entry_node_id,
-            ctx.query,
-            strategy=strategy,
-            max_hops=ctx.max_hops,
-            execution_context=ctx,
-        )
+                ctx.state.metadata.setdefault(_CONSUMED_PAUSES_KEY, []).append(pause.node_id)
+        # A resume continues the paused run: the hop budget is NOT reset.
+        return await self._run_entry(entry_node_id, ctx, strategy)
 
     def inspect_resume(
         self,
@@ -1473,6 +1589,8 @@ class GraphExecutor:
                 available.append(key)
             else:
                 unrecoverable.append(key)
+        if ctx.state.metadata.get(MIGRATION_BLOCKED_KEY):
+            unrecoverable.append("graph_version")
 
         return ResumeReadiness(
             status=ctx.state.status,
@@ -1522,22 +1640,27 @@ class GraphExecutor:
         name: str = "Execution checkpoint",
         max_inline_chars: int | None = None,
     ) -> ContextNode:
-        """Persist a resumable execution snapshot as a runtime context node."""
+        """Persist a resumable execution snapshot as a runtime context node.
+
+        Retention is applied first, so the snapshot never carries more than the
+        policy allows; with ``checkpoints_per_session`` set, older checkpoints of
+        the session (and their blobs) are pruned afterwards.
+        """
+        apply_retention(ctx)
+        checkpoint_id = str(uuid.uuid4())
+        seq = next_checkpoint_seq(ctx)
         snap = ctx.snapshot()
         if max_inline_chars is not None:
-            snap = await self._offload_snapshot_blobs(ctx, snap, max_inline_chars)
+            snap = await self._offload_snapshot_blobs(ctx, snap, max_inline_chars, checkpoint_id)
         checkpoint = ContextNode(
+            node_id=checkpoint_id,
             name=name,
             description="Serialized execution checkpoint",
             content=json.dumps(snap, default=str),
             content_type="json",
             source="checkpoint",
             group_id=ctx.session_id,
-            attributes={
-                "origin": "checkpoint",
-                "session_id": ctx.session_id,
-                "graph_version": ctx.state.graph_version,
-            },
+            attributes=_checkpoint_attributes(ctx, seq),
         )
         await self.store.upsert_node(checkpoint)
         self._emit(
@@ -1545,8 +1668,13 @@ class GraphExecutor:
             "checkpoint",
             checkpoint.node_id,
             checkpoint.name,
-            payload={"checkpoint_node_id": checkpoint.node_id},
+            payload={"checkpoint_node_id": checkpoint.node_id, "seq": seq},
         )
+        keep = ctx.retention.checkpoints_per_session
+        if keep is not None:
+            await prune_checkpoints(
+                self.store, ctx.session_id, keep=keep, hard=ctx.retention.hard_delete_pruned,
+            )
         return checkpoint
 
     async def _offload_snapshot_blobs(
@@ -1554,6 +1682,7 @@ class GraphExecutor:
         ctx: ExecutionContext,
         snap: dict[str, Any],
         max_inline_chars: int,
+        checkpoint_id: str = "",
     ) -> dict[str, Any]:
         """Replace oversized top-level snapshot values with blob node refs."""
         async def offload(value: Any) -> Any:
@@ -1570,19 +1699,26 @@ class GraphExecutor:
                 content_type="json",
                 source="checkpoint",
                 group_id=ctx.session_id,
-                attributes={"origin": "checkpoint_blob", "session_id": ctx.session_id},
+                attributes={
+                    "origin": "checkpoint_blob",
+                    "session_id": ctx.session_id,
+                    "checkpoint_id": checkpoint_id,
+                },
             )
             await self.store.upsert_node(blob)
             return {"$ygg_blob": blob.node_id}
 
+        # snapshot() shares `outputs` / `state.data` with the live context: build
+        # new dicts, or the blob refs would replace the values in the running ctx.
         outputs = snap.get("outputs")
         if isinstance(outputs, dict):
-            for key, value in list(outputs.items()):
-                outputs[key] = await offload(value)
-        state_data = snap.get("state", {}).get("data")
+            snap["outputs"] = {key: await offload(value) for key, value in outputs.items()}
+        state = snap.get("state", {})
+        state_data = state.get("data")
         if isinstance(state_data, dict):
-            for key, value in list(state_data.items()):
-                state_data[key] = await offload(value)
+            snap["state"] = {
+                **state, "data": {key: await offload(value) for key, value in state_data.items()},
+            }
         return snap
 
     async def load_checkpoint(self, checkpoint_node_id: str) -> ExecutionContext:
@@ -1592,7 +1728,25 @@ class GraphExecutor:
             raise ValueError(f"Checkpoint node not found: {checkpoint_node_id}")
         snap = json.loads(node.content)
         await self._rehydrate_snapshot_blobs(snap)
-        return ExecutionContext.from_snapshot(snap)
+        ctx = ExecutionContext.from_snapshot(snap)
+        self._migrate_loaded(ctx)
+        return ctx
+
+    def register_migration(self, from_version: str, to_version: str, fn: MigrationFn) -> None:
+        """Register a step that rewrites a restored context between graph versions."""
+        self.migrations.register(from_version, to_version, fn)
+
+    def _migrate_loaded(self, ctx: ExecutionContext) -> None:
+        target = self.__dict__.get("graph_version")
+        if not target or ctx.state.graph_version == target:
+            return
+        source = ctx.state.graph_version
+        steps = migrate_context(ctx, self.migrations, target)
+        self._emit(
+            ctx, "migration", ctx.state.data.get("_last_node_id", ""), "",
+            payload={"from": source, "to": target, "steps": steps,
+                     "blocked": ctx.state.graph_version != target},
+        )
 
     async def _rehydrate_snapshot_blobs(self, snap: dict[str, Any]) -> None:
         """Inverse of ``_offload_snapshot_blobs`` — resolve ``$ygg_blob`` refs."""
@@ -1614,6 +1768,11 @@ class GraphExecutor:
         if isinstance(state_data, dict):
             for key, value in list(state_data.items()):
                 state_data[key] = await resolve(value)
+
+    async def load_latest_checkpoint(self, session_id: str) -> ExecutionContext | None:
+        """Restore the session's newest checkpoint, or None when it has none."""
+        node = await self.store.latest_checkpoint(session_id)
+        return None if node is None else await self.load_checkpoint(node.node_id)
 
     async def resume_from_checkpoint(
         self,
@@ -1968,9 +2127,8 @@ class GraphExecutor:
     async def _run_sequential(self, node: AnyNode, ctx: ExecutionContext) -> Any:
         if ctx.is_paused():
             return None
-        if ctx.hop_count >= ctx.max_hops:
+        if not _take_hop(ctx):
             return None
-        ctx.hop_count += 1
 
         hop_event = self._emit(ctx, "hop", node.node_id, node.name or "", payload={
             "hop":       ctx.hop_count,
@@ -2011,9 +2169,8 @@ class GraphExecutor:
     async def _run_parallel(self, node: AnyNode, ctx: ExecutionContext) -> Any:
         if ctx.is_paused():
             return None
-        if ctx.hop_count >= ctx.max_hops:
+        if not _take_hop(ctx):
             return None
-        ctx.hop_count += 1
         hop_event = self._emit(ctx, "hop", node.node_id, node.name or "", payload={
             "hop":       ctx.hop_count,
             "node_type": str(node.node_type),
@@ -2109,7 +2266,7 @@ class GraphExecutor:
         hop_events = []
         valid_nodes = [(nid, n) for nid, n in zip(ready, nodes) if n is not None]
         for nid, n in valid_nodes:
-            ctx.hop_count += 1
+            _take_hop(ctx)
             hop_event = self._emit(ctx, "hop", nid, n.name or "", payload={
                 "hop":       ctx.hop_count,
                 "node_type": str(n.node_type),
@@ -2144,13 +2301,13 @@ class GraphExecutor:
         while sorter.is_active():
             if ctx.is_paused():
                 return
-            if ctx.hop_count >= ctx.max_hops:
+            if ctx.run_hops >= ctx.max_hops:
                 return
             wave += 1
             ready = self._claim_ready_nodes(sorter, ctx)
             if not ready:
                 continue
-            remaining = max(ctx.max_hops - ctx.hop_count, 0)
+            remaining = max(ctx.max_hops - ctx.run_hops, 0)
             if remaining == 0:
                 return
             if len(ready) > remaining:
@@ -2393,6 +2550,7 @@ class GraphExecutor:
         for _iteration in range(node.max_iterations):
             loop.iterations += 1
             policy = node.execution_policy
+            check_budget(ctx)          # outside the retry: an empty budget is not transient
             # Bind this turn's messages and token budget; the loop reassigns both.
             last_response = await self._call_with_retry(
                 functools.partial(
@@ -2403,6 +2561,7 @@ class GraphExecutor:
                 policy=policy,
                 parent_event_id=agent_event_id,
             )
+            self._account_usage(ctx, getattr(last_response, "usage", None) or {})
             recovered = await self._recover_agent_turn(
                 node, ctx, last_response, loop, agent_event_id=agent_event_id
             )
@@ -2432,7 +2591,7 @@ class GraphExecutor:
 
         Returns an early-result dict when the agent loop must not run at all.
         """
-        if node.pause_before:
+        if node.pause_before and not consume_pause_before(ctx, node.node_id):
             await self._pause_execution(
                 ctx,
                 node,
@@ -2617,7 +2776,8 @@ class GraphExecutor:
         loop.messages = self._require_backend().extend_messages(loop.messages, response, tool_results)
         # Bound the re-read: once the history is long, shrink old turns in place
         # every _HISTORY_COMPACT_EVERY iterations (batched so caching stays warm).
-        if _HISTORY_COMPACT_EVERY and loop.iterations % _HISTORY_COMPACT_EVERY == 0:
+        every = compact_every()
+        if every and loop.iterations % every == 0:
             _compact_history(loop.messages)
         return True
 
@@ -2856,7 +3016,7 @@ class GraphExecutor:
             child = ExecutionContext(
                 query=sub_query,
                 session_id=ctx.session_id,
-                max_hops=max(ctx.max_hops - ctx.hop_count, 1),
+                max_hops=max(ctx.max_hops - ctx.run_hops, 1),
                 state=ctx.state,
                 allowed_tools=ctx.allowed_tools,
                 extra_messages=list(ctx.extra_messages),
@@ -2867,6 +3027,7 @@ class GraphExecutor:
             await self._dispatch_strategy(node.strategy, sub_entry, child)
             ctx.trace.extend(child.trace)
             ctx.hop_count += child.hop_count
+            ctx.run_hops += child.run_hops
             return child.outputs.get(exit_id)
 
         ctx._active_subgraphs.append(node.node_id)
@@ -3092,8 +3253,9 @@ class GraphExecutor:
         runtime_payload = dict(payload) if isinstance(payload, dict) else {"input": payload}
         await self._validate_node_schemas(node, input_payload=payload, ctx=ctx)
         idempotency_key = self._idempotency_key(node, payload)
-        if idempotency_key and idempotency_key in ctx.state.idempotency_cache:
-            return ctx.state.idempotency_cache[idempotency_key]
+        hit, cached = idempotency_get(ctx, idempotency_key)
+        if hit:
+            return cached
 
         injected = self._callable_injection_kwargs(fn, ctx)
 
@@ -3109,8 +3271,7 @@ class GraphExecutor:
             policy=node.execution_policy,
         )
         await self._validate_node_schemas(node, output_payload=result, ctx=ctx)
-        if idempotency_key:
-            ctx.state.idempotency_cache[idempotency_key] = result
+        idempotency_put(ctx, idempotency_key, result)
         return result
 
     async def _execute_transform(
@@ -3139,8 +3300,9 @@ class GraphExecutor:
             input_data = dict(ctx.state.data)
 
         idempotency_key = self._idempotency_key(node, input_data)
-        if idempotency_key and idempotency_key in ctx.state.idempotency_cache:
-            return ctx.state.idempotency_cache[idempotency_key]
+        hit, cached = idempotency_get(ctx, idempotency_key)
+        if hit:
+            return cached
 
         t0 = time.monotonic()
         injected = self._callable_injection_kwargs(fn, ctx)
@@ -3171,8 +3333,7 @@ class GraphExecutor:
             parent_event_id=parent_event_id,
         )
 
-        if idempotency_key:
-            ctx.state.idempotency_cache[idempotency_key] = result
+        idempotency_put(ctx, idempotency_key, result)
         return result
 
     async def _execute_reasoner(
@@ -3335,6 +3496,12 @@ class GraphExecutor:
         if src.include_node_facts:
             facts.extend(self._facts_from_nodes(src, await self.store.list_nodes()))
         return facts
+
+    def _account_usage(self, ctx: ExecutionContext, usage: dict[str, int]) -> None:
+        """Record one LLM call's tokens on the context and tell usage listeners."""
+        record_usage(ctx, usage)
+        for listener in self.__dict__.get("usage_listeners", []):
+            listener(ctx, usage)
 
     async def _chat_once(
         self,

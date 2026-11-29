@@ -53,6 +53,7 @@ Skip these until later:
 - [Advanced configuration](docs/advanced-configuration.md)
 - [Batch execution](docs/batch-execution.md)
 - [Long-running workflows](docs/long-running-workflows.md)
+- [Sessions](docs/sessions.md) and the [always-on runtime](docs/always-on-runtime.md)
 - [API reference](API_REFERENCE.md)
 
 ## Install

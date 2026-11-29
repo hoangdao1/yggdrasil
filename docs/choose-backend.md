@@ -74,6 +74,24 @@ executor = GraphExecutor(
 claude_code_executor = ClaudeCodeExecutor(store, cwd="/path/to/project")
 ```
 
+## Graph Stores
+
+| Store | Durable | Multi-process | Use for |
+|---|---|---|---|
+| `NetworkXGraphStore` | no (`save`/`load` to JSON) | no | tests, notebooks, single short-lived runs |
+| `SQLiteGraphStore("ygg.db")` | yes, one file | yes (WAL + atomic compare-and-set) | always-on agents, sessions, leases, schedules |
+| `Neo4jGraphStore` | yes | yes | large shared knowledge graphs (no leases yet) |
+
+```python
+from yggdrasil_lm import GraphApp, SQLiteGraphStore
+
+app = GraphApp(store=SQLiteGraphStore("ygg.db"))   # stdlib sqlite3, no extra install
+```
+
+`SQLiteGraphStore` keeps nodes, edges, checkpoints (indexed for
+`latest_checkpoint(session_id)`), and the key-value table used by leases and
+schedules. See [Always-on runtime](always-on-runtime.md).
+
 ## Why This Split Exists
 
 The runtime should not force a single model provider. The builder API is there to make setup discoverable, while the low-level backend classes still expose full control.

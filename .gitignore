@@ -13,3 +13,8 @@ dist/
 # mypy
 .mypy_cache/
 uv.lock
+# Coverage
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/

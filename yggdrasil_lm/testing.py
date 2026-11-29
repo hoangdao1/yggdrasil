@@ -41,9 +41,14 @@ __all__ = [
 ]
 
 
-def end_turn(text: str, reasoning: str = "") -> LLMResponse:
-    """Build an end-of-turn LLM response carrying plain text."""
-    return LLMResponse(text=text, tool_calls=[], stop_reason="end_turn", reasoning=reasoning)
+def end_turn(
+    text: str, reasoning: str = "", *, usage: dict[str, int] | None = None,
+) -> LLMResponse:
+    """Build an end-of-turn LLM response carrying plain text (and optional token usage)."""
+    return LLMResponse(
+        text=text, tool_calls=[], stop_reason="end_turn", reasoning=reasoning,
+        usage=dict(usage or {}),
+    )
 
 
 def max_tokens_truncated(text: str = "", reasoning: str = "") -> LLMResponse:
@@ -157,6 +162,7 @@ def _response_to_dict(resp: LLMResponse) -> dict[str, Any]:
         "tool_calls":  [asdict(tc) for tc in resp.tool_calls],
         "stop_reason": resp.stop_reason,
         "reasoning":   resp.reasoning,
+        "usage":       resp.usage,
     }
 
 
@@ -166,6 +172,7 @@ def _response_from_dict(data: dict[str, Any]) -> LLMResponse:
         tool_calls=[ToolCall(**tc) for tc in data.get("tool_calls", [])],
         stop_reason=data["stop_reason"],
         reasoning=data.get("reasoning", ""),
+        usage=data.get("usage", {}),
     )
 
 

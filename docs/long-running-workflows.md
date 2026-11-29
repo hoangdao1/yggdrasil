@@ -61,6 +61,35 @@ resumed = await executor.resume_from_checkpoint(
 
 Checkpoint nodes store a serialized `ExecutionContext`.
 
+### Reusing A Context
+
+A context can serve many inputs. `max_hops` applies to **each run**: `run()`
+resets `ctx.run_hops`, while `resume()` continues the paused run's budget.
+`ctx.hop_count` is the lifetime total. Resuming a `pause_before` gate lets that
+context pass it once. The gate is never removed from the shared graph, so other
+sessions still pause there.
+
+### Auto-Checkpointing And Restarts
+
+```python
+from yggdrasil_lm import ExecutionOptions, SQLiteGraphStore
+
+executor = GraphExecutor(SQLiteGraphStore("ygg.db"), backend=backend)
+executor.default_auto_checkpoint = "pause"        # "pause" | "run_end" | "both"
+ctx = await executor.run(entry.node_id, "...")    # or options=ExecutionOptions(auto_checkpoint=...)
+
+# ...later, in another process:
+restored = await executor.load_latest_checkpoint(ctx.session_id)
+```
+
+A cancelled run (shutdown, SIGTERM) is marked `interrupted` and, with
+auto-checkpointing on, checkpointed so another process can resume it.
+`RetentionPolicy(checkpoints_per_session=K)` prunes older checkpoints.
+Checkpoints written for an older `graph_version` are migrated on load (see
+[Always-on runtime](always-on-runtime.md#graph-version-migrations)).
+
+Runnable, offline: `python -m examples.durable_restart`.
+
 ## Trace And Debugging
 
 Long-running workflows emit richer trace events than a simple request-response run.
@@ -84,6 +113,8 @@ Use the simplest thing that fits:
 
 - use `resume(...)` if the same process keeps the context in memory
 - add checkpoints when resumptions may happen later or elsewhere
+- use a [`Session`](sessions.md) for a conversation that keeps history across inputs
+- use the [`AgentRuntime`](always-on-runtime.md) for many sessions, several workers, and schedules
 
 ## Related Docs
 

@@ -33,7 +33,11 @@ export function updateStatusBar() {
   const errors = summary.error_count || 0;
 
   setText("stat-hops", `${hops} hops`);
-  setText("stat-events", `${summary.event_count || state.events.length} events`);
+  const rotated = summary.trace_evicted_count || 0;
+  setText(
+    "stat-events",
+    `${summary.event_count || state.events.length} events` + (rotated ? ` (+${rotated} rotated out)` : ""),
+  );
   setText("stat-agents", `${agents} agents`);
   setText("stat-tools", `${toolCalls} tool calls`);
   setText("stat-errors", `${errors} errors`);

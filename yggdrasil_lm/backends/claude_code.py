@@ -40,9 +40,11 @@ from yggdrasil_lm.core.executor import (
     RoutingDecision,
     _query_text,
     _summarise,
+    consume_pause_before,
 )
 from yggdrasil_lm.core.nodes import AgentNode, ToolNode
 from yggdrasil_lm.core.store import GraphStore
+from yggdrasil_lm.defaults import router_model
 
 # ---------------------------------------------------------------------------
 # Optional SDK imports — kept at module level so tests can patch them.
@@ -433,7 +435,7 @@ class ClaudeCodeExecutor(GraphExecutor):
             composer=composer,
             backend=_ClaudeCodeBootstrapBackend(),
             embedder=embedder,
-            router_model="claude-haiku-4-5-20251001",
+            router_model=router_model(),
         )
         self._backend = None   # not used — Agent SDK owns the LLM loop
 
@@ -542,7 +544,7 @@ class ClaudeCodeExecutor(GraphExecutor):
         # AgentNode (including the entry node of a sub-graph step) would be silently
         # skipped under the Claude Code executor and the run would proceed past the
         # intended review point. Suspend before doing any work (no SDK required).
-        if node.pause_before:
+        if node.pause_before and not consume_pause_before(ctx, node.node_id):
             await self._pause_execution(
                 ctx,
                 node,

@@ -141,6 +141,7 @@ function renderWorkflowState(summary) {
       <div class="kv-row"><span class="kv-key">current node</span><span class="kv-val">${escapeHtml(summary.current_node_name || "n/a")}</span></div>
       <div class="kv-row"><span class="kv-key">finalized</span><span class="kv-val">${summary.finalized ? "yes" : "no"}</span></div>
       <div class="kv-row"><span class="kv-key">runtime events</span><span class="kv-val">${summary.runtime_event_count || 0}</span></div>
+      <div class="kv-row"><span class="kv-key">rotated-out events</span><span class="kv-val">${summary.trace_evicted_count || 0}</span></div>
     </div>
   `;
 }

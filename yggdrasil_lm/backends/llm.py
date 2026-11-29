@@ -54,7 +54,19 @@ class LLMResponse:
     # Captured so the executor can (a) salvage it when `text` is empty and (b)
     # tell "the model truncated mid-thought" apart from "the model is done".
     reasoning:  str = ""
+    # Token accounting when the provider reports it: {"input_tokens", "output_tokens"}.
+    usage:      dict[str, int] = field(default_factory=dict)
     _raw: Any = field(default=None, repr=False)  # backend raw object for message continuation
+
+
+def _usage(response: Any, input_attr: str, output_attr: str) -> dict[str, int]:
+    """Normalise a provider's usage block to ``{"input_tokens", "output_tokens"}``."""
+    usage = getattr(response, "usage", None)
+    values = {
+        "input_tokens": getattr(usage, input_attr, None),
+        "output_tokens": getattr(usage, output_attr, None),
+    }
+    return {k: v for k, v in values.items() if isinstance(v, int)}
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +343,8 @@ class AnthropicBackend(LLMBackend):
                 stop_reason = "end_turn"
         return LLMResponse(
             text=text, tool_calls=tool_calls, stop_reason=stop_reason,
-            reasoning=reasoning, _raw=response,
+            reasoning=reasoning, usage=_usage(response, "input_tokens", "output_tokens"),
+            _raw=response,
         )
 
     def extend_messages(
@@ -458,7 +471,8 @@ class OpenAIBackend(LLMBackend):
             stop_reason, tool_calls, tools, text, reasoning)
         return LLMResponse(
             text=text, tool_calls=tool_calls, stop_reason=stop_reason,
-            reasoning=reasoning, _raw=msg,
+            reasoning=reasoning, usage=_usage(response, "prompt_tokens", "completion_tokens"),
+            _raw=msg,
         )
 
     def extend_messages(

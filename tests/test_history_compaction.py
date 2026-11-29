@@ -5,7 +5,7 @@ the head (task) + most-recent turns full.
 
 from __future__ import annotations
 
-from yggdrasil_lm.core.executor import (
+from yggdrasil_lm.core.history import (
     _HISTORY_ELIDE_CHARS,
     _HISTORY_ELIDE_MARK,
     _clip_for_history,

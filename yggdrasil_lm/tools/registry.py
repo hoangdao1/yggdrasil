@@ -28,6 +28,7 @@ from yggdrasil_lm.tools.kg_query import (
     neighbors as kg_neighbors,
     reachable as kg_reachable,
 )
+from yggdrasil_lm.tools.memory import remember
 from yggdrasil_lm.tools.web_search import search as web_search
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -144,3 +145,4 @@ default_registry.register("tools.echo.echo", echo)
 default_registry.register("tools.kg_query.neighbors", kg_neighbors)
 default_registry.register("tools.kg_query.reachable", kg_reachable)
 default_registry.register("tools.kg_query.facts", kg_facts)
+default_registry.register("tools.memory.remember", remember)

@@ -17,6 +17,10 @@ This is a quick navigation guide for contributors and LLM coding tools.
 - `yggdrasil/tools/`: built-in tools and registry
 - `yggdrasil/exporters/`: trace export
 - `yggdrasil/viz/`: browser trace UI
+- `yggdrasil_lm/runtime/`: always-on layer: `Session`, `AgentRuntime`, leases, scheduler, daemon (`python -m yggdrasil_lm.runtime`)
+- `yggdrasil_lm/core/retention.py`, `budget.py`, `history.py`, `migration.py`: long-lived context support used by the executor
+- `yggdrasil_lm/backends/sqlite.py`: durable single-file `SQLiteGraphStore`
+- `yggdrasil_lm/defaults.py`: model defaults (env-overridable)
 
 ## Where To Put Changes
 
@@ -31,6 +35,8 @@ This is a quick navigation guide for contributors and LLM coding tools.
 - `docs/neurosymbolic-reasoning.md`: `ReasonerNode` + the built-in Datalog engine, and why Datalog over a plain Python function
 - `docs/explainable-systems.md`: run-time explainability (`explain_run`)
 - `docs/observability.md`: tracing and debugging
+- `docs/sessions.md`: `Session`, history compaction, long-term memory
+- `docs/always-on-runtime.md`: `AgentRuntime`, leases, scheduler, retention, budgets, migrations
 
 ## Best Entry Points For Reading
 
